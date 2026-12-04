@@ -56,5 +56,5 @@ debug = 1
 
 [profile.release]
 strip = true
-lto = true
+lto = "thin"
 codegen-units = 1
