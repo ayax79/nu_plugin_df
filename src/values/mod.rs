@@ -1,68 +1,142 @@
 mod dataframe;
 
-pub use dataframe::{NuDataFrameCustomValue, dataframe_type};
+pub use dataframe::{NuDataFrame, NuDataFrameCustomValue};
 
-use datafusion::prelude::DataFrame;
 use nu_plugin::EngineInterface;
-use nu_protocol::{CustomValue, ShellError, Span, Value};
+use nu_protocol::{CustomValue, LabeledError, Span, Type, Value};
 use uuid::Uuid;
 
-use crate::cache::Cache;
-use crate::error::shell;
+use crate::cache::Cacheable;
 use crate::plugin::DfPlugin;
 
-pub const TYPE_NAME: &str = "datafusion_dataframe";
 pub const PREVIEW_ROWS: usize = 20;
 pub const COLLECT_DEFAULT: usize = 10_000;
 
-pub fn cache_and_value(
-    plugin: &DfPlugin,
-    engine: &EngineInterface,
-    df: DataFrame,
-    span: Span,
-) -> Result<Value, ShellError> {
-    let id = Uuid::new_v4();
-    plugin.cache.insert(engine, id, df, span)?;
-    Ok(Value::custom(Box::new(NuDataFrameCustomValue { id }), span))
+pub enum NuDataFusionType {
+    DataFrame,
 }
 
-pub fn dataframe_from_custom(
-    cache: &Cache,
-    value: &Value,
-    span: Span,
-) -> Result<DataFrame, ShellError> {
-    let custom = match value {
-        Value::Custom { val, .. } => val,
-        _ => {
-            return Err(shell(
-                span,
-                "expected dataframe",
-                format!("found {}", value.get_type()),
-            ));
+impl NuDataFusionType {
+    pub fn name(&self) -> &'static str {
+        match self {
+            NuDataFusionType::DataFrame => "datafusion_dataframe",
         }
-    };
-    let handle = custom
-        .as_any()
-        .downcast_ref::<NuDataFrameCustomValue>()
-        .ok_or_else(|| {
-            shell(
-                span,
-                "expected dataframe",
-                format!("found custom value '{}'", custom.type_name()),
-            )
-        })?;
-    cache.get(&handle.id)?.ok_or_else(|| {
-        shell(
-            span,
-            "stale dataframe handle",
-            "this dataframe is no longer in the plugin cache",
-        )
-    })
+    }
+
+    pub fn nu_type(&self) -> Type {
+        Type::Custom(self.name().into())
+    }
 }
 
-pub fn id_from_custom_box(custom: &dyn CustomValue) -> Option<Uuid> {
-    custom
-        .as_any()
-        .downcast_ref::<NuDataFrameCustomValue>()
-        .map(|v| v.id)
+/// Every kind of object the plugin can hold in its cache.
+#[derive(Debug, Clone)]
+pub enum NuDataFusionObject {
+    DataFrame(NuDataFrame),
+}
+
+/// Plugin-side object that is handed to Nushell as a custom value.
+///
+/// Implementors provide the cache plumbing (via [`Cacheable`]) plus the
+/// mapping to their custom value type; lookup, caching and conversion to
+/// a Nushell [`Value`] are provided.
+pub trait CustomValueSupport: Cacheable {
+    type CV: NuDataFusionCustomValue<ObjectType = Self> + 'static;
+
+    fn get_type_static() -> NuDataFusionType;
+
+    fn custom_value(self) -> Self::CV;
+
+    /// The plain Nushell value shown when the custom value is displayed.
+    fn base_value(self, plugin: &DfPlugin, span: Span) -> Result<Value, LabeledError>;
+
+    fn into_value(self, span: Span) -> Value {
+        Value::custom(Box::new(self.custom_value()), span)
+    }
+
+    fn try_from_custom_value(
+        plugin: &DfPlugin,
+        cv: &Self::CV,
+        span: Span,
+    ) -> Result<Self, LabeledError> {
+        Self::get_cached(plugin, cv.id())?.ok_or_else(|| {
+            LabeledError::new(format!("stale {} handle", Self::get_type_static().name()))
+                .with_label("this value is no longer in the plugin cache", span)
+        })
+    }
+
+    fn try_from_value(plugin: &DfPlugin, value: &Value) -> Result<Self, LabeledError> {
+        let span = value.span();
+        let expected = Self::get_type_static().name();
+        let found = match value {
+            Value::Custom { val, .. } => match val.as_any().downcast_ref::<Self::CV>() {
+                Some(cv) => return Self::try_from_custom_value(plugin, cv, span),
+                None => format!("custom value '{}'", val.type_name()),
+            },
+            _ => value.get_type().to_string(),
+        };
+        Err(
+            LabeledError::new(format!("expected {expected}, found {found}"))
+                .with_label(format!("expected {expected}"), span),
+        )
+    }
+
+    /// Caches the object and returns the custom value that refers to it.
+    fn cache_and_to_value(
+        self,
+        plugin: &DfPlugin,
+        engine: &EngineInterface,
+        span: Span,
+    ) -> Result<Value, LabeledError> {
+        Ok(self.cache(plugin, engine, span)?.into_value(span))
+    }
+}
+
+/// The custom value Nushell holds: a handle into the plugin cache.
+pub trait NuDataFusionCustomValue: CustomValue {
+    type ObjectType: CustomValueSupport<CV = Self>;
+
+    fn id(&self) -> &Uuid;
+
+    fn custom_value_to_base_value(
+        &self,
+        plugin: &DfPlugin,
+        span: Span,
+    ) -> Result<Value, LabeledError> {
+        Self::ObjectType::try_from_custom_value(plugin, self, span)?.base_value(plugin, span)
+    }
+}
+
+/// Dispatches plugin-level custom value hooks to the concrete type.
+pub enum CustomValueType {
+    DataFrame(NuDataFrameCustomValue),
+}
+
+impl CustomValueType {
+    pub fn try_from_custom_value(val: &dyn CustomValue, span: Span) -> Result<Self, LabeledError> {
+        let any = val.as_any();
+        if let Some(cv) = any.downcast_ref::<NuDataFrameCustomValue>() {
+            Ok(Self::DataFrame(cv.clone()))
+        } else {
+            Err(
+                LabeledError::new(format!("unsupported custom value '{}'", val.type_name()))
+                    .with_label("not a DataFusion plugin value", span),
+            )
+        }
+    }
+
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::DataFrame(cv) => cv.id,
+        }
+    }
+
+    pub fn custom_value_to_base_value(
+        &self,
+        plugin: &DfPlugin,
+        span: Span,
+    ) -> Result<Value, LabeledError> {
+        match self {
+            Self::DataFrame(cv) => cv.custom_value_to_base_value(plugin, span),
+        }
+    }
 }
