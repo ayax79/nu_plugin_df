@@ -1,7 +1,9 @@
+use std::cmp::Ordering;
 use std::future::Future;
 
 use datafusion::prelude::SessionContext;
 use nu_plugin::{EngineInterface, Plugin, PluginCommand};
+use nu_protocol::ast::Operator;
 use nu_protocol::{
     CustomValue, LabeledError, ShellError, Span, Spanned, Value, shell_error::generic::GenericError,
 };
@@ -82,6 +84,28 @@ impl Plugin for DfPlugin {
         let span = custom_value.span;
         CustomValueType::try_from_custom_value(custom_value.item.as_ref(), span)?
             .custom_value_to_base_value(self, span)
+    }
+
+    fn custom_value_partial_cmp(
+        &self,
+        _engine: &EngineInterface,
+        custom_value: Box<dyn CustomValue>,
+        other_value: Value,
+    ) -> Result<Option<Ordering>, LabeledError> {
+        CustomValueType::try_from_custom_value(custom_value.as_ref(), other_value.span())?
+            .custom_value_partial_cmp(self, other_value)
+    }
+
+    fn custom_value_operation(
+        &self,
+        engine: &EngineInterface,
+        left: Spanned<Box<dyn CustomValue>>,
+        operator: Spanned<Operator>,
+        right: Value,
+    ) -> Result<Value, LabeledError> {
+        let span = left.span;
+        CustomValueType::try_from_custom_value(left.item.as_ref(), span)?
+            .custom_value_operation(self, engine, operator, right, span)
     }
 
     fn custom_value_dropped(
