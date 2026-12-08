@@ -1,9 +1,14 @@
 mod dataframe;
+mod expression;
 
 pub use dataframe::{NuDataFrame, NuDataFrameCustomValue};
+pub use expression::{NuExpression, NuExpressionCustomValue};
+
+use std::cmp::Ordering;
 
 use nu_plugin::EngineInterface;
-use nu_protocol::{CustomValue, LabeledError, Span, Type, Value};
+use nu_protocol::ast::Operator;
+use nu_protocol::{CustomValue, LabeledError, Span, Spanned, Type, Value};
 use uuid::Uuid;
 
 use crate::cache::Cacheable;
@@ -14,12 +19,14 @@ pub const COLLECT_DEFAULT: usize = 10_000;
 
 pub enum NuDataFusionType {
     DataFrame,
+    Expression,
 }
 
 impl NuDataFusionType {
     pub fn name(&self) -> &'static str {
         match self {
             NuDataFusionType::DataFrame => "datafusion_dataframe",
+            NuDataFusionType::Expression => "datafusion_expression",
         }
     }
 
@@ -32,6 +39,7 @@ impl NuDataFusionType {
 #[derive(Debug, Clone)]
 pub enum NuDataFusionObject {
     DataFrame(NuDataFrame),
+    Expression(NuExpression),
 }
 
 /// Plugin-side object that is handed to Nushell as a custom value.
@@ -58,6 +66,11 @@ pub trait CustomValueSupport: Cacheable {
         cv: &Self::CV,
         span: Span,
     ) -> Result<Self, LabeledError> {
+        // A custom value created in this process still carries its object;
+        // one that came back from Nushell only has the id.
+        if let Some(object) = cv.object() {
+            return Ok(object.clone());
+        }
         Self::get_cached(plugin, cv.id())?.ok_or_else(|| {
             LabeledError::new(format!("stale {} handle", Self::get_type_static().name()))
                 .with_label("this value is no longer in the plugin cache", span)
@@ -97,6 +110,18 @@ pub trait NuDataFusionCustomValue: CustomValue {
 
     fn id(&self) -> &Uuid;
 
+    /// The wrapped object, if this custom value was created in this process.
+    /// It is never serialized, so values received from Nushell return `None`.
+    fn object(&self) -> Option<&Self::ObjectType>;
+
+    /// Compare against another value. Only equality is meaningful:
+    /// returns `Some(Equal)` when equal, `None` otherwise.
+    fn custom_value_partial_cmp(
+        &self,
+        plugin: &DfPlugin,
+        other: Value,
+    ) -> Result<Option<Ordering>, LabeledError>;
+
     fn custom_value_to_base_value(
         &self,
         plugin: &DfPlugin,
@@ -104,11 +129,30 @@ pub trait NuDataFusionCustomValue: CustomValue {
     ) -> Result<Value, LabeledError> {
         Self::ObjectType::try_from_custom_value(plugin, self, span)?.base_value(plugin, span)
     }
+
+    /// Evaluate `self <operator> right`. Unsupported unless overridden.
+    fn custom_value_operation(
+        &self,
+        _plugin: &DfPlugin,
+        _engine: &EngineInterface,
+        operator: Spanned<Operator>,
+        _right: Value,
+        _span: Span,
+    ) -> Result<Value, LabeledError> {
+        let type_name = Self::ObjectType::get_type_static().name();
+        Err(
+            LabeledError::new(format!("operators are not supported on {type_name}")).with_label(
+                format!("`{}` is not supported here", operator.item),
+                operator.span,
+            ),
+        )
+    }
 }
 
 /// Dispatches plugin-level custom value hooks to the concrete type.
 pub enum CustomValueType {
     DataFrame(NuDataFrameCustomValue),
+    Expression(NuExpressionCustomValue),
 }
 
 impl CustomValueType {
@@ -116,6 +160,8 @@ impl CustomValueType {
         let any = val.as_any();
         if let Some(cv) = any.downcast_ref::<NuDataFrameCustomValue>() {
             Ok(Self::DataFrame(cv.clone()))
+        } else if let Some(cv) = any.downcast_ref::<NuExpressionCustomValue>() {
+            Ok(Self::Expression(cv.clone()))
         } else {
             Err(
                 LabeledError::new(format!("unsupported custom value '{}'", val.type_name()))
@@ -127,6 +173,7 @@ impl CustomValueType {
     pub fn id(&self) -> Uuid {
         match self {
             Self::DataFrame(cv) => cv.id,
+            Self::Expression(cv) => cv.id,
         }
     }
 
@@ -137,6 +184,34 @@ impl CustomValueType {
     ) -> Result<Value, LabeledError> {
         match self {
             Self::DataFrame(cv) => cv.custom_value_to_base_value(plugin, span),
+            Self::Expression(cv) => cv.custom_value_to_base_value(plugin, span),
+        }
+    }
+
+    pub fn custom_value_partial_cmp(
+        &self,
+        plugin: &DfPlugin,
+        other: Value,
+    ) -> Result<Option<Ordering>, LabeledError> {
+        match self {
+            Self::DataFrame(cv) => cv.custom_value_partial_cmp(plugin, other),
+            Self::Expression(cv) => cv.custom_value_partial_cmp(plugin, other),
+        }
+    }
+
+    pub fn custom_value_operation(
+        &self,
+        plugin: &DfPlugin,
+        engine: &EngineInterface,
+        operator: Spanned<Operator>,
+        right: Value,
+        span: Span,
+    ) -> Result<Value, LabeledError> {
+        match self {
+            Self::DataFrame(cv) => cv.custom_value_operation(plugin, engine, operator, right, span),
+            Self::Expression(cv) => {
+                cv.custom_value_operation(plugin, engine, operator, right, span)
+            }
         }
     }
 }
