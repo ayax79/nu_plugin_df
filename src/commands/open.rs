@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
-use datafusion::datasource::file_format::options::ReadOptions;
+use datafusion::datasource::file_format::options::{ArrowReadOptions, ReadOptions};
 use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
 use datafusion::error::DataFusionError;
 use datafusion::prelude::{
@@ -95,7 +95,7 @@ impl PluginCommand for Open {
             path.span,
         )?;
         let url = table_url(&path.item, Path::new(&cwd), path.span)?;
-        let df = scan(plugin, url, &path_string, kind, call, span)?;
+        let df = scan(plugin, url, &expanded_path, kind, call, span)?;
         if let Some(name) = call.get_flag::<String>("as")? {
             register_table(
                 &plugin.ctx,
@@ -114,7 +114,7 @@ impl PluginCommand for Open {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileKind {
     Parquet,
     Csv,
@@ -189,18 +189,20 @@ fn parse_kind(t: &str, span: nu_protocol::Span) -> Result<FileKind, nu_protocol:
 fn scan(
     plugin: &DfPlugin,
     url: ListingTableUrl,
-    path: &str,
+    path: &Path,
     kind: FileKind,
     call: &EvaluatedCall,
     span: nu_protocol::Span,
 ) -> Result<DataFrame, nu_protocol::ShellError> {
+    let ext = listing_extension(&url, path, kind);
+    let ext = ext.as_str();
     match kind {
-        FileKind::Parquet => plugin.block_on(
-            read_listing(&plugin.ctx, url, ParquetReadOptions::default()),
-            span,
-        ),
+        FileKind::Parquet => {
+            let opts = ParquetReadOptions::default().file_extension(ext);
+            plugin.block_on(read_listing(&plugin.ctx, url, opts), span)
+        }
         FileKind::Csv | FileKind::Tsv => {
-            let mut opts = CsvReadOptions::new();
+            let mut opts = CsvReadOptions::new().file_extension(ext);
             if kind == FileKind::Tsv {
                 opts = opts.delimiter(b'\t');
             }
@@ -224,10 +226,7 @@ fn scan(
             plugin.block_on(read_listing(&plugin.ctx, url, opts), span)
         }
         FileKind::Ndjson => {
-            let mut opts = JsonReadOptions {
-                file_extension: ".jsonl",
-                ..Default::default()
-            };
+            let mut opts = JsonReadOptions::default().file_extension(ext);
 
             if let Some(n) = call.get_flag::<i64>("infer-schema")? {
                 opts.schema_infer_max_records = n.max(0) as usize;
@@ -235,16 +234,49 @@ fn scan(
             plugin.block_on(read_listing(&plugin.ctx, url, opts), span)
         }
         FileKind::Json => {
-            let mut opts = JsonReadOptions::default();
+            let mut opts = JsonReadOptions::default().file_extension(ext);
             if let Some(n) = call.get_flag::<i64>("infer-schema")? {
                 opts.schema_infer_max_records = n.max(0) as usize;
             }
             plugin.block_on(read_listing(&plugin.ctx, url, opts), span)
         }
         FileKind::Arrow => {
-            let path_buf = PathBuf::from(path);
-            plugin.block_on(read_arrow(&plugin.ctx, &path_buf), span)
+            let opts = ArrowReadOptions {
+                file_extension: ext,
+                ..Default::default()
+            };
+            plugin.block_on(read_listing(&plugin.ctx, url, opts), span)
         }
+    }
+}
+
+/// The file extension DataFusion should accept for this scan.
+///
+/// DataFusion rejects a single file, and skips files in a listing, whose
+/// extension differs from the read options' `file_extension`. Its defaults
+/// (`.parquet`, `.csv`, `.json`, ...) don't cover `.pq`, `.tsv`, `.ndjson` or
+/// a file opened with an explicit `--type`, so take it from the path instead:
+/// - a single file: its own extension, or none;
+/// - a glob: the extension of its last component, if it has one;
+/// - otherwise (a directory, or a glob like `data/*`): the type's usual one.
+fn listing_extension(url: &ListingTableUrl, path: &Path, kind: FileKind) -> String {
+    let own = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"));
+    let is_dir = url.is_collection() && url.get_glob().is_none();
+    match own {
+        Some(ext) if !is_dir => ext,
+        None if !url.is_collection() => String::new(),
+        _ => match kind {
+            FileKind::Parquet => ".parquet",
+            FileKind::Csv => ".csv",
+            FileKind::Tsv => ".tsv",
+            FileKind::Ndjson => ".jsonl",
+            FileKind::Json => ".json",
+            FileKind::Arrow => ".arrow",
+        }
+        .to_string(),
     }
 }
 
@@ -327,21 +359,6 @@ async fn read_listing<'a>(
     ctx.read_table(Arc::new(provider))
 }
 
-async fn read_arrow(
-    ctx: &datafusion::prelude::SessionContext,
-    path: &Path,
-) -> Result<DataFrame, datafusion::error::DataFusionError> {
-    use datafusion::arrow::ipc::reader::FileReader;
-    use std::fs::File;
-    let file = File::open(path)?;
-    let reader = FileReader::try_new(file, None)?;
-    let mut batches = Vec::new();
-    for batch in reader {
-        batches.push(batch?);
-    }
-    ctx.read_batches(batches)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +413,99 @@ mod tests {
         assert!(kind_error(&dir.join("README")).contains("path without a file extension"));
         assert!(kind_error(&dir.join("notes.txt")).contains("'.txt'"));
         assert!(file_kind(&dir, Some("csv"), Span::test_data(), Span::test_data()).is_ok());
+    }
+
+    /// Reads `typed` (relative to `cwd`) the way `scan` does, with default
+    /// options apart from the file extension and the TSV delimiter.
+    fn read_kind(cwd: &Path, typed: &str, kind: FileKind) -> usize {
+        let typed = Path::new(typed);
+        let url = table_url(typed, cwd, Span::test_data()).expect("url");
+        let ext = listing_extension(&url, &cwd.join(typed), kind);
+        let ext = ext.as_str();
+        let ctx = SessionContext::new();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        rt.block_on(async {
+            let df = match kind {
+                FileKind::Parquet => {
+                    let opts = ParquetReadOptions::default().file_extension(ext);
+                    read_listing(&ctx, url, opts).await?
+                }
+                FileKind::Csv | FileKind::Tsv => {
+                    let mut opts = CsvReadOptions::new().file_extension(ext);
+                    if kind == FileKind::Tsv {
+                        opts = opts.delimiter(b'\t');
+                    }
+                    read_listing(&ctx, url, opts).await?
+                }
+                FileKind::Ndjson | FileKind::Json => {
+                    let opts = JsonReadOptions::default().file_extension(ext);
+                    read_listing(&ctx, url, opts).await?
+                }
+                FileKind::Arrow => {
+                    let opts = ArrowReadOptions {
+                        file_extension: ext,
+                        ..Default::default()
+                    };
+                    read_listing(&ctx, url, opts).await?
+                }
+            };
+            df.count().await
+        })
+        .unwrap_or_else(|e| panic!("reading {typed:?} as {kind:?}: {e}"))
+    }
+
+    fn write_batch_files(dir: &Path) {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::ipc::writer::FileWriter;
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))])
+                .expect("batch");
+
+        for name in ["x.arrow", "y.arrow"] {
+            let file = std::fs::File::create(dir.join(name)).expect("create arrow");
+            let mut writer = FileWriter::try_new(file, &schema).expect("arrow writer");
+            writer.write(&batch).expect("write arrow");
+            writer.finish().expect("finish arrow");
+        }
+
+        let file = std::fs::File::create(dir.join("x.pq")).expect("create parquet");
+        let mut writer = datafusion::parquet::arrow::ArrowWriter::try_new(file, schema, None)
+            .expect("parquet writer");
+        writer.write(&batch).expect("write parquet");
+        writer.close().expect("close parquet");
+    }
+
+    #[test]
+    fn reads_extensions_datafusion_does_not_default_to() {
+        let (_tmp, dir) = bracket_dir();
+        std::fs::write(dir.join("a.tsv"), "x\ty\n1\t2\n3\t4\n").unwrap();
+        std::fs::write(dir.join("b.tsv"), "x\ty\n5\t6\n").unwrap();
+        std::fs::write(dir.join("a.ndjson"), "{\"x\":1}\n{\"x\":2}\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x\n1\n").unwrap();
+        std::fs::write(dir.join("README"), "x\n1\n2\n3\n").unwrap();
+        write_batch_files(&dir);
+
+        assert_eq!(read_kind(&dir, "a.tsv", FileKind::Tsv), 2);
+        assert_eq!(read_kind(&dir, "x.pq", FileKind::Parquet), 2);
+        assert_eq!(read_kind(&dir, "a.ndjson", FileKind::Ndjson), 2);
+        assert_eq!(read_kind(&dir, "notes.txt", FileKind::Csv), 1);
+        assert_eq!(read_kind(&dir, "README", FileKind::Csv), 3);
+        assert_eq!(read_kind(&dir, "*.tsv", FileKind::Tsv), 3);
+        assert_eq!(read_kind(&dir, "*.pq", FileKind::Parquet), 2);
+        // A directory picks files by the type's usual extension.
+        assert_eq!(read_kind(&dir, ".", FileKind::Tsv), 3);
+    }
+
+    #[test]
+    fn arrow_is_a_listing_scan() {
+        let (_tmp, dir) = bracket_dir();
+        write_batch_files(&dir);
+        assert_eq!(read_kind(&dir, "x.arrow", FileKind::Arrow), 2);
+        assert_eq!(read_kind(&dir, "*.arrow", FileKind::Arrow), 4);
+        assert_eq!(read_kind(&dir, ".", FileKind::Arrow), 4);
     }
 }
