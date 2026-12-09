@@ -3212,6 +3212,7 @@ dependencies = [
  "futures",
  "indexmap",
  "log",
+ "nu-path",
  "nu-plugin",
  "nu-plugin-test-support",
  "nu-protocol",
@@ -3220,6 +3221,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "typetag",
+ "url",
  "uuid",
 ]
 
