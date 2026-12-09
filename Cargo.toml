@@ -19,6 +19,7 @@ name = "nu_plugin_df"
 path = "src/main.rs"
 
 [dependencies]
+nu-path = "0.117.0"
 nu-plugin = "0.117.0"
 nu-protocol = "0.117.0"
 
@@ -39,6 +40,7 @@ rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 typetag = "0.2"
+url = "2.5"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
